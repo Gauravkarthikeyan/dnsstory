@@ -1,0 +1,31 @@
+name: Live lookups
+# Real resolutions from the root, on a runner with normal DNS access. Manual for
+# now: the public internet is not something a push should fail on.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Resolve real names
+        run: |
+          set -u
+          check() {
+            want=$1; shift
+            out=$(./target/release/dnsstory --no-color "$@"); code=$?
+            echo "$out"; echo "exit $code"; echo
+            [ "$code" = "$want" ] || { echo "::error::dnsstory $* exited $code, expected $want"; exit 1; }
+            if echo "$out" | grep -q "warning: something on this network"; then
+              echo "::error::interception warning on a GitHub runner"; exit 1
+            fi
+          }
+          check 0 www.example.com
+          check 0 github.com AAAA
+          check 0 www.wikipedia.org
+          check 0 gmail.com MX
+          check 1 this-name-does-not-exist.invalid
