@@ -2,5 +2,12 @@
 name = "dnsstory"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "A from-scratch DNS resolver that explains every hop of a lookup"
+license = "MIT"
+repository = "https://github.com/Gauravkarthikeyan/dnsstory"
+readme = "README.md"
+keywords = ["dns", "resolver", "cli", "networking"]
+categories = ["command-line-utilities", "network-programming"]
 
 [dependencies]
