@@ -17,7 +17,8 @@ jobs:
           set -u
           check() {
             want=$1; shift
-            out=$(./target/release/dnsstory --no-color "$@"); code=$?
+            code=0
+            out=$(./target/release/dnsstory --no-color "$@") || code=$?
             echo "$out"; echo "exit $code"; echo
             [ "$code" = "$want" ] || { echo "::error::dnsstory $* exited $code, expected $want"; exit 1; }
             if echo "$out" | grep -q "warning: something on this network"; then
@@ -25,7 +26,8 @@ jobs:
             fi
           }
           check 0 www.example.com
-          check 0 github.com AAAA
+          check 0 cloudflare.com AAAA
+          check 1 github.com AAAA
           check 0 www.wikipedia.org
           check 0 gmail.com MX
           check 1 this-name-does-not-exist.invalid
