@@ -49,8 +49,8 @@ pub fn type_from_name(s: &str) -> Option<u16> {
 }
 
 pub const NOERROR: u8 = 0;
-pub const SERVFAIL: u8 = 2;
 pub const NXDOMAIN: u8 = 3;
+#[cfg(test)]
 pub const REFUSED: u8 = 5;
 
 pub fn rcode_name(r: u8) -> String {
@@ -95,10 +95,6 @@ impl Name {
 
     pub fn labels(&self) -> &[String] {
         &self.0
-    }
-
-    pub fn is_root(&self) -> bool {
-        self.0.is_empty()
     }
 
     /// True for the name itself and every name below it.
