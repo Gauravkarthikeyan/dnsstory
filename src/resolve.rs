@@ -73,8 +73,14 @@ pub enum Event {
     },
     /// A name server came without glue; finding its address is a lookup of its own.
     FindServer { depth: usize, ns: Name },
-    /// Following a CNAME: the whole walk starts again for the target.
-    Restart { depth: usize, alias: Name, target: Name },
+    /// Following a CNAME: the walk starts again for the target, from the closest zone
+    /// whose servers are already known (the root if none).
+    Restart {
+        depth: usize,
+        alias: Name,
+        target: Name,
+        from: Name,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +108,7 @@ pub fn resolve(net: &mut dyn Transport, qname: &Name, qtype: u16) -> Trace {
         next_id: 0x5d5d,
         addresses: HashMap::new(),
         finding: HashSet::new(),
+        zones: HashMap::new(),
     };
     let outcome = r.lookup(qname, qtype, 0);
     Trace {
@@ -122,8 +129,11 @@ struct Resolver<'a> {
     addresses: HashMap<Name, Vec<IpAddr>>,
     /// Name servers whose address is being looked up right now, to catch cycles.
     finding: HashSet<Name>,
+    /// Every delegation seen so far, so a later walk can skip the levels above it.
+    zones: HashMap<Name, Vec<Delegate>>,
 }
 
+#[derive(Clone)]
 struct Delegate {
     name: Name,
     ips: Vec<IpAddr>,
@@ -140,14 +150,22 @@ fn roots() -> Vec<Delegate> {
 }
 
 impl Resolver<'_> {
+    /// The deepest zone above `name` whose servers are already known.
+    fn closest(&self, name: &Name) -> (Name, Vec<Delegate>) {
+        self.zones
+            .iter()
+            .filter(|(zone, _)| name.is_within(zone))
+            .max_by_key(|(zone, _)| zone.labels().len())
+            .map_or_else(|| (Name::root(), roots()), |(z, s)| (z.clone(), s.clone()))
+    }
+
     fn lookup(&mut self, qname: &Name, qtype: u16, depth: usize) -> Outcome {
         if depth > MAX_DEPTH {
             return Outcome::Failed(format!("gave up: more than {MAX_DEPTH} nested lookups"));
         }
         let mut name = qname.clone();
         let mut chain: Vec<Record> = vec![];
-        let mut zone = Name::root();
-        let mut servers = roots();
+        let (mut zone, mut servers) = self.closest(&name);
         loop {
             let Some(reply) = self.ask_zone(&zone, &servers, &name, qtype, depth) else {
                 return Outcome::Failed(format!("no server for {zone} gave a usable answer"));
@@ -162,14 +180,14 @@ impl Resolver<'_> {
                     if chain.iter().filter(|r| r.rtype == wire::CNAME).count() > MAX_CNAMES {
                         return Outcome::Failed(format!("gave up: more than {MAX_CNAMES} CNAMEs in a row"));
                     }
+                    (zone, servers) = self.closest(&target);
                     self.events.push(Event::Restart {
                         depth,
                         alias: name.clone(),
                         target: target.clone(),
+                        from: zone.clone(),
                     });
                     name = target;
-                    zone = Name::root();
-                    servers = roots();
                 }
                 Reply::Referral {
                     zone: child,
@@ -183,6 +201,9 @@ impl Resolver<'_> {
                             Delegate { name: n, ips }
                         })
                         .collect();
+                    // Servers that came with an address first: each one without is a detour.
+                    servers.sort_by_key(|d| d.ips.is_empty());
+                    self.zones.insert(child.clone(), servers.clone());
                     zone = child;
                 }
                 Reply::NxDomain => return Outcome::NxDomain,
@@ -564,7 +585,9 @@ mod tests {
                     format!("{depth} {} {what}", server.name)
                 }
                 Event::FindServer { depth, ns } => format!("{depth} find {ns}"),
-                Event::Restart { depth, target, .. } => format!("{depth} restart {target}"),
+                Event::Restart {
+                    depth, target, from, ..
+                } => format!("{depth} restart {target} from {from}"),
             })
             .collect()
     }
@@ -602,7 +625,7 @@ mod tests {
             records.iter().map(|r| wire::type_name(r.rtype)).collect::<Vec<_>>(),
             ["CNAME", "A"]
         );
-        assert!(kinds(&t).contains(&"0 restart www.example.com.".to_string()));
+        assert!(kinds(&t).contains(&"0 restart www.example.com. from example.com.".to_string()));
         // ns1.hosting.net's address was found once and reused for the second walk.
         assert_eq!(kinds(&t).iter().filter(|k| k.contains("find")).count(), 1);
     }
@@ -620,6 +643,35 @@ mod tests {
         );
         let mx = resolve(&mut net, &n("example.com"), wire::MX);
         assert!(matches!(mx.outcome, Outcome::Answer(ref r) if r[0].rtype == wire::MX));
+    }
+
+    #[test]
+    fn after_a_cname_the_walk_starts_from_the_closest_known_zone() {
+        let mut net = internet();
+        let t = resolve(&mut net, &n("blog.example.com"), wire::A);
+        let k = kinds(&t);
+        let after: Vec<&String> = k.iter().skip_while(|e| !e.contains("restart")).collect();
+        assert_eq!(
+            after,
+            [
+                "0 restart www.example.com. from example.com.",
+                "0 ns1.hosting.net. answer"
+            ]
+        );
+    }
+
+    #[test]
+    fn servers_that_came_with_an_address_are_tried_first() {
+        let mut net = internet();
+        // com lists a glueless server first and one inside example.com (with glue) second.
+        net.zones[1].records = vec![
+            ns("example.com", "ns1.hosting.net"),
+            ns("example.com", "ns.example.com"),
+            a("ns.example.com", [203, 0, 113, 53]),
+        ];
+        let t = resolve(&mut net, &n("www.example.com"), wire::A);
+        assert!(!kinds(&t).iter().any(|k| k.contains("find")), "{:?}", kinds(&t));
+        assert_eq!(t.events.len(), 3);
     }
 
     #[test]

@@ -83,13 +83,15 @@ pub fn tell(t: &Trace, style: &Style) -> String {
                     ))
                 );
             }
-            Event::Restart { depth, target, .. } => {
-                let _ = writeln!(
-                    out,
-                    "{}   {}",
-                    indent(*depth),
-                    style.dim(&format!("start again at the root, this time for {target}"))
-                );
+            Event::Restart {
+                depth, target, from, ..
+            } => {
+                let how = if from.labels().is_empty() {
+                    format!("start again at the root, this time for {target}")
+                } else {
+                    format!("start again for {target}, from the {from} servers already known")
+                };
+                let _ = writeln!(out, "{}   {}", indent(*depth), style.dim(&how));
             }
         }
     }
@@ -168,7 +170,12 @@ fn summary(t: &Trace, style: &Style) -> String {
                         .map_or(String::new(), |(_, rest)| rest.to_string())
                 })
                 .collect();
-            style.good(&format!("answer: {}", finals.join(", ")))
+            // The steps above list every record; the summary keeps to the first two.
+            let shown = match finals.len() {
+                0..=2 => finals.join(", "),
+                n => format!("{}, {} and {} more", finals[0], finals[1], n - 2),
+            };
+            style.good(&format!("answer: {shown}"))
         }
         Outcome::NxDomain => style.bad(&format!("{} does not exist", t.qname)),
         Outcome::NoData => style.bad(&format!("{} has no {} records", t.qname, wire::type_name(t.qtype))),
@@ -316,7 +323,10 @@ answer: A 93.184.215.14 (1h)
     fn aliases_missing_names_and_colour() {
         let s = story("blog.example.com", wire::A);
         assert!(s.contains("↪ blog.example.com. CNAME www.example.com. (1h)"), "{s}");
-        assert!(s.contains("start again at the root, this time for www.example.com."));
+        assert!(
+            s.contains("start again for www.example.com., from the example.com. servers already known"),
+            "{s}"
+        );
         assert!(
             s.contains("answer: CNAME www.example.com. (1h), A 93.184.215.14 (1h)"),
             "{s}"
@@ -352,6 +362,22 @@ answer: A 93.184.215.14 (1h)
             "{s}"
         );
         assert!(!story("www.example.com", wire::A).contains("warning"));
+    }
+
+    #[test]
+    fn a_long_answer_is_cut_short_in_the_summary() {
+        let mut net = internet();
+        let mx: Vec<Record> = (1..=5)
+            .map(|i| rec("example.com", wire::MX, wire::RData::Mx(i, n("mx.example.com"))))
+            .collect();
+        net.zones[4].records.retain(|r| r.rtype != wire::MX);
+        net.zones[4].records.extend(mx);
+        let t = resolve(&mut net, &n("example.com"), wire::MX);
+        let s = tell(&t, &Style { color: false });
+        assert!(
+            s.contains("answer: MX 1 mx.example.com. (1h), MX 2 mx.example.com. (1h) and 3 more"),
+            "{s}"
+        );
     }
 
     #[test]
