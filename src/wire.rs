@@ -102,6 +102,34 @@ impl Name {
         self.0.len() >= zone.0.len() && self.0[self.0.len() - zone.0.len()..] == zone.0[..]
     }
 
+    /// Uncompressed wire form, lowercase: the canonical form DNSSEC hashes and signs.
+    pub fn to_wire(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.wire_len());
+        write_name(&mut out, self);
+        out
+    }
+
+    /// Reads a name that must not use compression, returning it and the bytes it took.
+    pub fn from_wire_uncompressed(buf: &[u8]) -> Result<(Self, usize), String> {
+        let mut labels = Vec::new();
+        let mut pos = 0;
+        loop {
+            let len = *buf.get(pos).ok_or("name runs past the end")? as usize;
+            if len == 0 {
+                return Ok((Name(labels), pos + 1));
+            }
+            if len > 63 {
+                return Err(format!("label length {len:#x} where an uncompressed name was required"));
+            }
+            let label = buf.get(pos + 1..pos + 1 + len).ok_or("label runs past the end")?;
+            labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
+            pos += 1 + len;
+            if pos > 255 {
+                return Err("name longer than 255 bytes".into());
+            }
+        }
+    }
+
     fn wire_len(&self) -> usize {
         self.0.iter().map(|l| l.len() + 1).sum::<usize>() + 1
     }

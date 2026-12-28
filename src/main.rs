@@ -1,5 +1,10 @@
+// Validation lands in steps this week; the resolver starts calling these on Thursday.
+#[allow(dead_code)]
+mod dnssec;
 mod net;
 mod resolve;
+#[allow(dead_code)]
+mod sha256;
 mod story;
 mod wire;
 
