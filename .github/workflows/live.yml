@@ -31,3 +31,4 @@ jobs:
           check 0 www.wikipedia.org
           check 0 gmail.com MX
           check 1 this-name-does-not-exist.invalid
+          ./target/release/dnsstory --json www.wikipedia.org | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['outcome']['kind'] == 'answer', d; print('json ok:', len(d['events']), 'events')"

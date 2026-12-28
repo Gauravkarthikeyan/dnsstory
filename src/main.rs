@@ -1,6 +1,7 @@
 // Validation lands in steps this week; the resolver starts calling these on Thursday.
 #[allow(dead_code)]
 mod dnssec;
+mod json;
 mod net;
 mod resolve;
 #[allow(dead_code)]
@@ -15,12 +16,13 @@ use std::time::Duration;
 const HELP: &str = "\
 dnsstory: resolve a name from the root down and tell the story of every hop
 
-usage: dnsstory NAME [TYPE] [--timeout MS] [--no-color]
+usage: dnsstory NAME [TYPE] [--json] [--timeout MS] [--no-color]
 
 TYPE is A (default), AAAA, NS, MX, TXT, CNAME, SOA, ... or TYPE<number>.
 dnsstory asks the root servers itself, so it needs to reach UDP port 53 on the
 internet; it never asks your own resolver.
 
+  --json         print the trace as JSON instead of the story
   --timeout MS   how long to wait for each server (default 2000)
   --no-color     plain text (also NO_COLOR, or when piped)
   -h, --help     this help
@@ -33,12 +35,14 @@ struct Args {
     qtype: u16,
     timeout: Duration,
     color: bool,
+    json: bool,
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String> {
     let mut positional = vec![];
     let mut timeout = Duration::from_millis(2000);
     let mut color = true;
+    let mut json = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -51,6 +55,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
                 return Ok(None);
             }
             "--no-color" => color = false,
+            "--json" => json = true,
             "--timeout" => {
                 let ms: u64 = it
                     .next()
@@ -75,6 +80,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
         qtype,
         timeout,
         color,
+        json,
     }))
 }
 
@@ -91,7 +97,11 @@ fn main() -> ExitCode {
     let trace = resolve::resolve(&mut network, &args.name, args.qtype);
     let color =
         args.color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
-    print!("{}", story::tell(&trace, &story::Style { color }));
+    if args.json {
+        println!("{}", json::trace(&trace));
+    } else {
+        print!("{}", story::tell(&trace, &story::Style { color }));
+    }
     match trace.outcome {
         resolve::Outcome::Answer(_) => ExitCode::SUCCESS,
         resolve::Outcome::NxDomain | resolve::Outcome::NoData => ExitCode::from(1),
@@ -115,6 +125,7 @@ mod tests {
             ("example.com.".into(), wire::MX, 500)
         );
         assert_eq!(run(&["example.com"]).unwrap().unwrap().qtype, wire::A);
+        assert!(run(&["example.com", "--json"]).unwrap().unwrap().json);
         assert!(run(&[]).unwrap_err().contains("which name"));
         assert!(run(&["x", "BOGUS"]).unwrap_err().contains("unknown record type"));
         assert!(run(&["x", "--timeout", "0"]).is_err());

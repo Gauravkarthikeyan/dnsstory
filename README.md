@@ -43,6 +43,7 @@ cargo install --git https://github.com/Gauravkarthikeyan/dnsstory
 dnsstory github.com
 dnsstory gmail.com MX
 dnsstory cloudflare.com AAAA --timeout 1000
+dnsstory --json www.wikipedia.org   # the whole trace, for scripts
 ```
 
 Needs Rust 1.85 or newer. It also needs to reach UDP port 53 on the internet, because it talks to the root servers itself
@@ -126,7 +127,7 @@ detour as an aside. This one is from the test suite's small fake internet, where
 - [x] Wire format, iterative resolution, CNAMEs, glueless delegations, lame servers
 - [x] The story, with detours and interception warnings
 - [ ] DNSSEC: validate the chain of trust from the root key down, and tell that story too
-- [ ] `--json` for the trace
+- [x] `--json` for the trace
 - [ ] IPv6 transport
 - [ ] A timing waterfall: which hop made the lookup slow
 
