@@ -158,6 +158,8 @@ impl<'a> Montgomery<'a> {
     }
 
     /// a * b * R^-1 mod n (CIOS, Koç et al. 1996).
+    // Indexes t, a, b and n at shifted positions, as in the paper; iterators would hide that.
+    #[allow(clippy::needless_range_loop)]
     fn mul(&self, a: &[u32], b: &[u32]) -> Vec<u32> {
         let s = self.n.len();
         let mut t = vec![0u32; s + 2];
