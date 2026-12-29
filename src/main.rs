@@ -5,6 +5,8 @@ mod json;
 mod net;
 mod resolve;
 #[allow(dead_code)]
+mod rsa;
+#[allow(dead_code)]
 mod sha256;
 mod story;
 mod wire;

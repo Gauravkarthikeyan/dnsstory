@@ -1,8 +1,9 @@
 //! DNSSEC records (RFC 4034) and the checks that need no signature maths: key tags and
 //! DS digests. Signatures come next.
 
+use crate::rsa;
 use crate::sha256::sha256;
-use crate::wire::Name;
+use crate::wire::{self, Name, Record};
 
 /// The root's key-signing key since 11 October 2026 (KSK-2024), as a DS digest. From
 /// https://data.iana.org/root-anchors/root-anchors.xml; KSK-2017 (20326) no longer signs.
@@ -46,6 +47,8 @@ pub struct Rrsig {
     pub key_tag: u16,
     pub signer: Name,
     pub signature: Vec<u8>,
+    /// The first 18 bytes of the record data: everything the signature covers before the signer.
+    fixed: [u8; 18],
 }
 
 impl Dnskey {
@@ -130,7 +133,62 @@ impl Rrsig {
             key_tag: u16::from_be_bytes([rdata[16], rdata[17]]),
             signer,
             signature: rdata[18 + used..].to_vec(),
+            fixed: rdata[..18].try_into().unwrap(),
         })
+    }
+
+    /// The bytes this signature signs (RFC 4034 section 3.1.8.1): its own fields with the
+    /// signer in canonical form, then every record of the set in canonical form and order.
+    pub fn signed_data(&self, owner: &Name, rrset: &[&Record]) -> Vec<u8> {
+        let mut data = self.fixed.to_vec();
+        data.extend(self.signer.to_wire());
+        // A wildcard answer is signed as the wildcard: keep the last `labels` labels, add "*".
+        let mut owner_wire = owner.to_wire();
+        let labels = owner.labels();
+        if usize::from(self.labels) < labels.len() {
+            let kept = &labels[labels.len() - usize::from(self.labels)..];
+            owner_wire = Name::parse(&format!("*.{}", kept.join("."))).map_or(owner_wire, |n| n.to_wire());
+        }
+        let mut rdatas: Vec<Vec<u8>> = rrset.iter().map(|r| wire::rdata_bytes(&r.data)).collect();
+        rdatas.sort();
+        rdatas.dedup();
+        for rdata in rdatas {
+            data.extend(&owner_wire);
+            data.extend(self.type_covered.to_be_bytes());
+            data.extend(1u16.to_be_bytes());
+            data.extend(self.original_ttl.to_be_bytes());
+            data.extend((rdata.len() as u16).to_be_bytes());
+            data.extend(rdata);
+        }
+        data
+    }
+
+    /// Checks this signature over `rrset` (the records at `owner` of the covered type) with
+    /// `key`, at Unix time `now`.
+    pub fn verify(&self, key: &Dnskey, owner: &Name, rrset: &[&Record], now: u32) -> Result<(), String> {
+        if key.key_tag() != self.key_tag || key.algorithm != self.algorithm {
+            return Err(format!(
+                "signed by key {}, not this one ({})",
+                self.key_tag,
+                key.key_tag()
+            ));
+        }
+        if now < self.inception {
+            return Err("signature isn't valid yet".into());
+        }
+        if now > self.expiration {
+            return Err("signature has expired".into());
+        }
+        let data = self.signed_data(owner, rrset);
+        let ok = match self.algorithm {
+            8 => rsa::PublicKey::from_dnskey(&key.public_key)?.verify_sha256(&data, &self.signature),
+            a => return Err(format!("{} isn't supported yet", algorithm_name(a))),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err("signature doesn't match".into())
+        }
     }
 }
 
@@ -200,6 +258,92 @@ mod tests {
             ..ROOT_ANCHOR
         };
         assert!(ksk_2024().matches(&Name::root(), &sha1).is_err());
+    }
+
+    fn rrsig(fields: (u16, u8, u8, u32, u32, u32, u16), signer: &str, signature: &str) -> Rrsig {
+        let (covered, alg, labels, ttl, exp, inc, tag) = fields;
+        let mut rdata = covered.to_be_bytes().to_vec();
+        rdata.extend([alg, labels]);
+        for v in [ttl, exp, inc] {
+            rdata.extend(v.to_be_bytes());
+        }
+        rdata.extend(tag.to_be_bytes());
+        rdata.extend(Name::parse(signer).unwrap().to_wire());
+        rdata.extend(base64(signature));
+        Rrsig::parse(&rdata).unwrap()
+    }
+
+    #[test]
+    fn rfc_5702_rsa_sha256_example() {
+        let mut key = vec![1, 0, 3, 8];
+        key.extend(base64(
+            "AwEAAcFcGsaxxdgiuuGmCkVImy4h99CqT7jwY3pexPGcnUFtR2Fh36BponcwtkZ4cAgtvd4Qs8PkxUdp6p/DlUmObdk=",
+        ));
+        let key = Dnskey::parse(&key).unwrap();
+        assert_eq!(key.key_tag(), 9033);
+        let sig = rrsig(
+            (wire::A, 8, 3, 3600, 1_893_456_000, 946_684_800, 9033),
+            "example.net",
+            "kRCOH6u7l0QGy9qpC9l1sLncJcOKFLJ7GhiUOibu4teYp5VE9RncriShZNz85mwlMgNEacFYK/lPtPiVYP4bwg==",
+        );
+        let owner = Name::parse("www.example.net").unwrap();
+        let a = Record {
+            name: owner.clone(),
+            rtype: wire::A,
+            ttl: 3600,
+            data: wire::RData::A([192, 0, 2, 91].into()),
+        };
+        let now = 1_767_000_000;
+        assert_eq!(sig.verify(&key, &owner, &[&a], now), Ok(()));
+        let forged = Record {
+            data: wire::RData::A([192, 0, 2, 92].into()),
+            ..a.clone()
+        };
+        assert_eq!(
+            sig.verify(&key, &owner, &[&forged], now),
+            Err("signature doesn't match".into())
+        );
+        assert!(
+            sig.verify(&key, &owner, &[&a], 1_900_000_000)
+                .unwrap_err()
+                .contains("expired")
+        );
+    }
+
+    #[test]
+    fn the_real_root_key_set_verifies_under_ksk_2024() {
+        // The root's DNSKEY RRset and its RRSIG, fetched over DNS-over-HTTPS on 29 Dec 2026.
+        let msg = wire::Message::decode(include_bytes!("../testdata/root-dnskey.bin")).unwrap();
+        let keys: Vec<&Record> = msg.answers.iter().filter(|r| r.rtype == wire::DNSKEY).collect();
+        let parsed: Vec<Dnskey> = keys
+            .iter()
+            .map(|r| match &r.data {
+                wire::RData::Other(raw) => Dnskey::parse(raw).unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let ksk = parsed
+            .iter()
+            .find(|k| k.key_tag() == ROOT_ANCHOR.key_tag)
+            .expect("KSK-2024 is published");
+        assert_eq!(ksk.matches(&Name::root(), &ROOT_ANCHOR), Ok(true));
+        let sigs: Vec<Rrsig> = msg
+            .answers
+            .iter()
+            .filter(|r| r.rtype == wire::RRSIG)
+            .filter_map(|r| match &r.data {
+                wire::RData::Other(raw) => Rrsig::parse(raw).ok(),
+                _ => None,
+            })
+            .filter(|s| s.type_covered == wire::DNSKEY)
+            .collect();
+        let sig = sigs.iter().find(|s| s.key_tag == 38696).expect("an RRSIG by KSK-2024");
+        let now = sig.inception + 1;
+        assert_eq!(sig.verify(ksk, &Name::root(), &keys, now), Ok(()));
+        // Any other key fails, even one that's in the same set.
+        for other in parsed.iter().filter(|k| k.key_tag() != 38696) {
+            assert!(sig.verify(other, &Name::root(), &keys, now).is_err());
+        }
     }
 
     #[test]
