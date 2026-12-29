@@ -163,6 +163,8 @@ pub enum RData {
         mname: Name,
         rname: Name,
         serial: u32,
+        /// Refresh, retry and expire: kept so the record re-encodes byte for byte.
+        timers: [u32; 3],
         minimum: u32,
     },
     Mx(u16, Name),
@@ -191,6 +193,7 @@ impl fmt::Display for Record {
                 rname,
                 serial,
                 minimum,
+                ..
             } => {
                 write!(f, "{mname} {rname} serial {serial} negative-ttl {minimum}")
             }
@@ -313,8 +316,16 @@ fn write_record(out: &mut Vec<u8>, r: &Record) {
     let class: u16 = if r.rtype == OPT { 1232 } else { 1 };
     out.extend(class.to_be_bytes());
     out.extend(r.ttl.to_be_bytes());
+    let data = rdata_bytes(&r.data);
+    out.extend((data.len() as u16).to_be_bytes());
+    out.extend(data);
+}
+
+/// Record data in canonical form (RFC 4034 section 6.2): names uncompressed and lowercase,
+/// which is how the decoder already holds them.
+pub fn rdata_bytes(rdata: &RData) -> Vec<u8> {
     let mut data = Vec::new();
-    match &r.data {
+    match rdata {
         RData::A(ip) => data.extend(ip.octets()),
         RData::Aaaa(ip) => data.extend(ip.octets()),
         RData::Ns(n) | RData::Cname(n) => write_name(&mut data, n),
@@ -322,12 +333,13 @@ fn write_record(out: &mut Vec<u8>, r: &Record) {
             mname,
             rname,
             serial,
+            timers,
             minimum,
         } => {
             write_name(&mut data, mname);
             write_name(&mut data, rname);
             data.extend(serial.to_be_bytes());
-            for v in [7200u32, 3600, 1_209_600, *minimum] {
+            for v in timers.iter().chain([minimum]) {
                 data.extend(v.to_be_bytes());
             }
         }
@@ -343,8 +355,7 @@ fn write_record(out: &mut Vec<u8>, r: &Record) {
         }
         RData::Other(raw) => data.extend(raw),
     }
-    out.extend((data.len() as u16).to_be_bytes());
-    out.extend(data);
+    data
 }
 
 struct Reader<'a> {
@@ -434,11 +445,12 @@ impl Reader<'_> {
                 let mname = self.name()?;
                 let rname = self.name()?;
                 let serial = self.u32()?;
-                self.take(12)?;
+                let timers = [self.u32()?, self.u32()?, self.u32()?];
                 RData::Soa {
                     mname,
                     rname,
                     serial,
+                    timers,
                     minimum: self.u32()?,
                 }
             }
@@ -450,9 +462,17 @@ impl Reader<'_> {
                 let mut parts = Vec::new();
                 while self.pos < start + len {
                     let n = self.u8()? as usize;
-                    parts.push(String::from_utf8_lossy(self.take(n)?).into_owned());
+                    parts.push(self.take(n)?.to_vec());
                 }
-                RData::Txt(parts)
+                // Text that isn't UTF-8 stays raw, so it still re-encodes exactly.
+                match parts
+                    .iter()
+                    .map(|p| String::from_utf8(p.clone()))
+                    .collect::<Result<Vec<_>, _>>()
+                {
+                    Ok(text) => RData::Txt(text),
+                    Err(_) => RData::Other(self.buf[start..start + len].to_vec()),
+                }
             }
             _ => RData::Other(self.take(len)?.to_vec()),
         };
@@ -531,6 +551,7 @@ mod tests {
                     mname: name("ns.example"),
                     rname: name("me.example"),
                     serial: 7,
+                    timers: [7200, 3600, 1_209_600],
                     minimum: 300,
                 },
             },
