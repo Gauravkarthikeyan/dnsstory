@@ -1,6 +1,7 @@
 //! DNSSEC records (RFC 4034) and the checks that need no signature maths: key tags and
 //! DS digests. Signatures come next.
 
+use crate::p256;
 use crate::rsa;
 use crate::sha256::sha256;
 use crate::wire::{self, Name, Record};
@@ -182,6 +183,7 @@ impl Rrsig {
         let data = self.signed_data(owner, rrset);
         let ok = match self.algorithm {
             8 => rsa::PublicKey::from_dnskey(&key.public_key)?.verify_sha256(&data, &self.signature),
+            13 => p256::verify(&key.public_key, &sha256(&data), &self.signature)?,
             a => return Err(format!("{} isn't supported yet", algorithm_name(a))),
         };
         if ok {
@@ -308,6 +310,80 @@ mod tests {
                 .unwrap_err()
                 .contains("expired")
         );
+    }
+
+    #[test]
+    fn rfc_6605_ecdsa_p256_example() {
+        let mut key = vec![1, 1, 3, 13];
+        key.extend(base64(
+            "GojIhhXUN/u4v54ZQqGSnyhWJwaubCvTmeexv7bR6edbkrSqQpF64cYbcB7wNcP+e+MAnLr+Wi9xMWyQLc8NAA==",
+        ));
+        let key = Dnskey::parse(&key).unwrap();
+        assert_eq!(key.key_tag(), 55648);
+        let zone = Name::parse("example.net").unwrap();
+        let mut ds = vec![0xd9, 0x60, 13, 2];
+        ds.extend((0..32).map(|i| {
+            u8::from_str_radix(
+                &"b4c8c1fe2e7477127b27115656ad6256f424625bf5c1e2770ce6d6e37df61d17"[2 * i..2 * i + 2],
+                16,
+            )
+            .unwrap()
+        }));
+        assert_eq!(key.matches(&zone, &Ds::parse(&ds).unwrap()), Ok(true));
+        let sig = rrsig(
+            (wire::A, 13, 3, 3600, 1_284_026_679, 1_281_607_479, 55648),
+            "example.net",
+            "qx6wLYqmh+l9oCKTN6qIc+bw6ya+KJ8oMz0YP107epXAyGmt+3SNruPFKG7tZoLBLlUzGGus7ZwmwWep666VCw==",
+        );
+        let owner = Name::parse("www.example.net").unwrap();
+        let a = Record {
+            name: owner.clone(),
+            rtype: wire::A,
+            ttl: 3600,
+            data: wire::RData::A([192, 0, 2, 1].into()),
+        };
+        let then = 1_282_000_000;
+        assert_eq!(sig.verify(&key, &owner, &[&a], then), Ok(()));
+        let forged = Record {
+            data: wire::RData::A([192, 0, 2, 2].into()),
+            ..a.clone()
+        };
+        assert_eq!(
+            sig.verify(&key, &owner, &[&forged], then),
+            Err("signature doesn't match".into())
+        );
+        let mut bent = sig.clone();
+        bent.signature[10] ^= 0x40;
+        assert!(bent.verify(&key, &owner, &[&a], then).is_err());
+    }
+
+    #[test]
+    fn cloudflares_real_key_set_verifies() {
+        // cloudflare.com's DNSKEY RRset and RRSIG (ECDSA P-256), fetched over DoH on 30 Dec 2026.
+        let msg = wire::Message::decode(include_bytes!("../testdata/cloudflare-dnskey.bin")).unwrap();
+        let owner = Name::parse("cloudflare.com").unwrap();
+        let keys: Vec<&Record> = msg.answers.iter().filter(|r| r.rtype == wire::DNSKEY).collect();
+        let raw = |r: &Record| match &r.data {
+            wire::RData::Other(raw) => raw.clone(),
+            other => panic!("{other:?}"),
+        };
+        let parsed: Vec<Dnskey> = keys.iter().map(|r| Dnskey::parse(&raw(r)).unwrap()).collect();
+        assert!(
+            parsed.iter().all(|k| k.algorithm == 13),
+            "cloudflare.com signs with ECDSA P-256"
+        );
+        let sig = msg
+            .answers
+            .iter()
+            .filter(|r| r.rtype == wire::RRSIG)
+            .map(|r| Rrsig::parse(&raw(r)).unwrap())
+            .next()
+            .unwrap();
+        let key = parsed
+            .iter()
+            .find(|k| k.key_tag() == sig.key_tag)
+            .expect("the signing key is in the set");
+        assert_eq!(sig.verify(key, &owner, &keys, sig.inception + 1), Ok(()));
     }
 
     #[test]

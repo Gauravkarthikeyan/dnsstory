@@ -5,6 +5,8 @@ mod bignum;
 mod dnssec;
 mod json;
 mod net;
+#[allow(dead_code)]
+mod p256;
 mod resolve;
 #[allow(dead_code)]
 mod rsa;
