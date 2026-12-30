@@ -1,3 +1,5 @@
+#[allow(dead_code)]
+mod bignum;
 // Validation lands in steps this week; the resolver starts calling these on Thursday.
 #[allow(dead_code)]
 mod dnssec;
