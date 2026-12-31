@@ -239,6 +239,16 @@ impl Message {
         }
     }
 
+    /// The same query, with the DO bit set in EDNS when `dnssec` asks for signatures.
+    pub fn query_dnssec(id: u16, name: &Name, qtype: u16, dnssec: bool) -> Self {
+        let mut q = Self::query(id, name, qtype);
+        if dnssec {
+            // The OPT record's TTL field carries the extended flags; DO is its top bit.
+            q.additional[0].ttl = 0x8000;
+        }
+        q
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(512);
         out.extend(self.id.to_be_bytes());

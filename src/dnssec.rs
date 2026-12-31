@@ -67,6 +67,7 @@ impl Dnskey {
     }
 
     /// Flag bit 15 (value 1): a secure entry point, usually the key-signing key.
+    #[cfg(test)]
     pub fn is_sep(&self) -> bool {
         self.flags & 1 != 0
     }

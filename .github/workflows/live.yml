@@ -31,4 +31,15 @@ jobs:
           check 0 www.wikipedia.org
           check 0 gmail.com MX
           check 1 this-name-does-not-exist.invalid
+          verdict() {
+            want=$1; shift
+            code=0
+            out=$(./target/release/dnsstory --no-color --dnssec "$@") || code=$?
+            echo "$out" | sed -n '/^DNSSEC/,$p'; echo "exit $code"; echo
+            echo "$out" | grep -q "^$want" || { echo "::error::dnsstory --dnssec $* was not $want"; exit 1; }
+          }
+          verdict secure cloudflare.com
+          verdict secure isc.org
+          verdict insecure google.com
+          verdict bogus dnssec-failed.org
           ./target/release/dnsstory --json www.wikipedia.org | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['outcome']['kind'] == 'answer', d; print('json ok:', len(d['events']), 'events')"

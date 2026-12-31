@@ -51,6 +51,7 @@ pub fn tell(t: &Trace, style: &Style) -> String {
                 qtype,
                 took,
                 reply,
+                ..
             } => {
                 step += 1;
                 let pad = indent(*depth);
@@ -268,6 +269,67 @@ fn list(items: &[String], show: usize) -> String {
 /// Each detour level is drawn as a bar so nested lookups read as asides.
 fn indent(depth: usize) -> String {
     "   │".repeat(depth)
+}
+
+/// The chain of trust, one line per check, then the verdict.
+pub fn tell_chain(c: &crate::chain::Chain, style: &Style) -> String {
+    use crate::chain::{Check, Verdict};
+    use crate::dnssec::algorithm_name;
+    let mut out = format!("\n{}\n", style.bold("DNSSEC, from the root key down"));
+    for check in &c.checks {
+        let line = match check {
+            Check::Anchor { tag } => {
+                let name = if *tag == 38696 { " (KSK-2024)" } else { "" };
+                style.dim(&format!("  start from root key {tag}{name}, built into dnsstory"))
+            }
+            Check::Keys {
+                zone,
+                count,
+                signed_by,
+                algorithm,
+            } => style.good(&format!(
+                "  ✓ {zone} has {count} {}, signed by key {signed_by} ({})",
+                if *count == 1 { "key" } else { "keys" },
+                algorithm_name(*algorithm)
+            )),
+            Check::Vouched {
+                child,
+                parent,
+                key,
+                signed_by,
+            } => style.good(&format!(
+                "  ✓ {parent} vouches for {child} key {key} (a DS record, signed by key {signed_by})"
+            )),
+            Check::Unsigned { child, parent } => style.bad(&format!(
+                "  ! {child} isn't signed: {parent} published no DS for it (the proof of that isn't checked yet)"
+            )),
+            Check::Answer {
+                name,
+                rtype,
+                signed_by,
+                algorithm,
+            } => style.good(&format!(
+                "  ✓ {name} {} is signed by key {signed_by} ({})",
+                wire::type_name(*rtype),
+                algorithm_name(*algorithm)
+            )),
+            Check::Problem { what, why } => style.bad(&format!("  ✗ {what}: {why}")),
+        };
+        out.push_str(&line);
+        out.push('\n');
+    }
+    let verdict = match &c.verdict {
+        Verdict::Secure => style.good("secure: every hop checked, from the root key to the answer"),
+        Verdict::Insecure(zone) => style.bad(&format!(
+            "insecure: {zone} and everything below it are unsigned, so the answer can't be checked"
+        )),
+        Verdict::Bogus(why) => style.bad(&format!(
+            "bogus: {why}. A validating resolver would refuse this answer."
+        )),
+    };
+    out.push_str(&verdict);
+    out.push('\n');
+    out
 }
 
 #[cfg(test)]

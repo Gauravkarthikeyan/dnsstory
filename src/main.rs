@@ -1,16 +1,11 @@
-#[allow(dead_code)]
 mod bignum;
-// Validation lands in steps this week; the resolver starts calling these on Thursday.
-#[allow(dead_code)]
+mod chain;
 mod dnssec;
 mod json;
 mod net;
-#[allow(dead_code)]
 mod p256;
 mod resolve;
-#[allow(dead_code)]
 mod rsa;
-#[allow(dead_code)]
 mod sha256;
 mod story;
 mod wire;
@@ -22,12 +17,16 @@ use std::time::Duration;
 const HELP: &str = "\
 dnsstory: resolve a name from the root down and tell the story of every hop
 
-usage: dnsstory NAME [TYPE] [--json] [--timeout MS] [--no-color]
+usage: dnsstory NAME [TYPE] [--dnssec] [--json] [--timeout MS] [--no-color]
 
 TYPE is A (default), AAAA, NS, MX, TXT, CNAME, SOA, ... or TYPE<number>.
+Exit codes: 0 answer, 1 no such name or type, 2 usage, 3 lookup failed,
+4 DNSSEC says the answer is bogus.
+
 dnsstory asks the root servers itself, so it needs to reach UDP port 53 on the
 internet; it never asks your own resolver.
 
+  --dnssec       also check the chain of trust, from the root key to the answer
   --json         print the trace as JSON instead of the story
   --timeout MS   how long to wait for each server (default 2000)
   --no-color     plain text (also NO_COLOR, or when piped)
@@ -42,6 +41,7 @@ struct Args {
     timeout: Duration,
     color: bool,
     json: bool,
+    dnssec: bool,
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String> {
@@ -49,6 +49,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
     let mut timeout = Duration::from_millis(2000);
     let mut color = true;
     let mut json = false;
+    let mut dnssec = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -62,6 +63,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
             }
             "--no-color" => color = false,
             "--json" => json = true,
+            "--dnssec" => dnssec = true,
             "--timeout" => {
                 let ms: u64 = it
                     .next()
@@ -87,6 +89,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
         timeout,
         color,
         json,
+        dnssec,
     }))
 }
 
@@ -100,13 +103,33 @@ fn main() -> ExitCode {
         }
     };
     let mut network = net::Network { timeout: args.timeout };
-    let trace = resolve::resolve(&mut network, &args.name, args.qtype);
+    let trace = resolve::resolve_with(&mut network, &args.name, args.qtype, args.dnssec);
     let color =
         args.color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+    let chain = args.dnssec.then(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as u32);
+        let root = std::net::IpAddr::V4(resolve::ROOT_HINTS[0].1.into());
+        chain::validate(&trace, &mut network, &dnssec::ROOT_ANCHOR, root, now)
+    });
     if args.json {
         println!("{}", json::trace(&trace));
     } else {
-        print!("{}", story::tell(&trace, &story::Style { color }));
+        let style = story::Style { color };
+        print!("{}", story::tell(&trace, &style));
+        if let Some(c) = &chain {
+            print!("{}", story::tell_chain(c, &style));
+        }
+    }
+    if matches!(
+        chain,
+        Some(chain::Chain {
+            verdict: chain::Verdict::Bogus(_),
+            ..
+        })
+    ) {
+        return ExitCode::from(4);
     }
     match trace.outcome {
         resolve::Outcome::Answer(_) => ExitCode::SUCCESS,

@@ -70,6 +70,8 @@ pub enum Event {
         qtype: u16,
         took: Duration,
         reply: Reply,
+        /// DS and RRSIG records that came with the reply, kept for DNSSEC validation.
+        proof: Vec<Record>,
     },
     /// A name server came without glue; finding its address is a lookup of its own.
     FindServer { depth: usize, ns: Name },
@@ -99,10 +101,17 @@ pub struct Trace {
     pub took: Duration,
 }
 
+#[cfg(test)]
 pub fn resolve(net: &mut dyn Transport, qname: &Name, qtype: u16) -> Trace {
+    resolve_with(net, qname, qtype, false)
+}
+
+/// With `dnssec`, every query sets the DO bit, so servers send their signatures along.
+pub fn resolve_with(net: &mut dyn Transport, qname: &Name, qtype: u16, dnssec: bool) -> Trace {
     let started = Instant::now();
     let mut r = Resolver {
         net,
+        dnssec,
         events: vec![],
         queries: 0,
         next_id: 0x5d5d,
@@ -122,6 +131,7 @@ pub fn resolve(net: &mut dyn Transport, qname: &Name, qtype: u16) -> Trace {
 
 struct Resolver<'a> {
     net: &'a mut dyn Transport,
+    dnssec: bool,
     events: Vec<Event>,
     queries: usize,
     next_id: u16,
@@ -271,12 +281,22 @@ impl Resolver<'_> {
     fn ask(&mut self, zone: &Name, server: Server, qname: &Name, qtype: u16, depth: usize) -> Reply {
         self.queries += 1;
         self.next_id = self.next_id.wrapping_mul(25173).wrapping_add(13849);
-        let query = Message::query(self.next_id, qname, qtype);
+        let query = Message::query_dnssec(self.next_id, qname, qtype, self.dnssec);
         let started = Instant::now();
+        let mut proof = vec![];
         let reply = match self.net.exchange(server.ip, &query.encode()) {
             Ok(bytes) => match Message::decode(&bytes) {
                 Ok(msg) if msg.id != query.id => Reply::Failed("reply has the wrong ID".into()),
-                Ok(msg) => classify(&msg, zone, qname, qtype),
+                Ok(msg) => {
+                    proof = msg
+                        .answers
+                        .iter()
+                        .chain(&msg.authority)
+                        .filter(|r| r.rtype == wire::DS || r.rtype == wire::RRSIG)
+                        .cloned()
+                        .collect();
+                    classify(&msg, zone, qname, qtype)
+                }
                 Err(e) => Reply::Failed(format!("unreadable reply: {e}")),
             },
             Err(e) => Reply::Failed(e),
@@ -290,6 +310,7 @@ impl Resolver<'_> {
             qtype,
             took,
             reply: reply.clone(),
+            proof,
         });
         reply
     }
@@ -421,6 +442,11 @@ pub mod fake {
         rec(name, wire::A, RData::A(Ipv4Addr::from(ip)))
     }
 
+    /// An RRSIG record (raw, as the decoder keeps it) that covers `rtype`.
+    pub fn covers(r: &Record, rtype: u16) -> bool {
+        matches!(&r.data, RData::Other(b) if r.rtype == wire::RRSIG && b.len() >= 2 && u16::from_be_bytes([b[0], b[1]]) == rtype)
+    }
+
     pub fn ns(zone: &str, host: &str) -> Record {
         rec(zone, wire::NS, RData::Ns(n(host)))
     }
@@ -471,6 +497,11 @@ pub mod fake {
                     .filter(|r| r.rtype == wire::NS && r.name == cut)
                     .cloned()
                     .collect();
+                let signed_cut = zone
+                    .records
+                    .iter()
+                    .filter(|r| r.name == cut && (r.rtype == wire::DS || covers(r, wire::DS)));
+                let ds: Vec<Record> = signed_cut.cloned().collect();
                 for r in &reply.authority {
                     if let RData::Ns(host) = &r.data {
                         reply.additional.extend(
@@ -481,6 +512,7 @@ pub mod fake {
                         );
                     }
                 }
+                reply.authority.extend(ds);
                 return reply;
             }
             reply.authoritative = true;
@@ -493,6 +525,13 @@ pub mod fake {
             } else if here.is_empty() {
                 reply.rcode = wire::NXDOMAIN;
             }
+            // Signed zones send the signatures that cover what they answered.
+            let answered: Vec<u16> = reply.answers.iter().map(|r| r.rtype).collect();
+            reply.answers.extend(
+                here.iter()
+                    .filter(|r| answered.iter().any(|&t| covers(r, t)))
+                    .map(|r| (*r).clone()),
+            );
             reply
         }
     }

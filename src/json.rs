@@ -27,6 +27,7 @@ fn event(e: &Event) -> String {
             qtype,
             took,
             reply,
+            ..
         } => format!(
             "{{\"event\":\"query\",\"depth\":{depth},\"zone\":{},\"server\":{},\"ip\":{},\"name\":{},\"type\":{},\"ms\":{},\"reply\":{}}}",
             string(&zone.to_string()),

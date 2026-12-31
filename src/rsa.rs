@@ -5,7 +5,7 @@ use crate::bignum::{less_than, limbs, modexp, to_bytes};
 use crate::sha256::sha256;
 
 /// DER prefix of the DigestInfo for SHA-256 (RFC 8017 section 9.2, note 1).
-const SHA256_DIGEST_INFO: [u8; 19] = [
+pub const SHA256_DIGEST_INFO: [u8; 19] = [
     0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20,
 ];
 
@@ -37,6 +37,7 @@ impl PublicKey {
         })
     }
 
+    #[cfg(test)]
     pub fn bits(&self) -> usize {
         self.modulus.len() * 8 - self.modulus[0].leading_zeros() as usize
     }
